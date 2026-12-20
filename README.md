@@ -42,7 +42,7 @@ The problem's time limit is read from Codeforces and checked against CPU time, w
 
 Output is compared with the sample line by line, ignoring blank lines and extra spaces. Case matters, unless the statement says the answer can be printed in any case.
 
-Problems that accept several answers can show Wrong Answer for a valid solution. `cf test` looks for this in the statement ("print any of them", "in any order") and shows a red warning, but it can miss problems that don't say so. It also warns when small decimal differences are allowed. Interactive problems are not supported.
+Problems that accept several answers can show Wrong Answer for a valid solution. `cf test` looks for this in the statement ("print any of them", "in any order") and shows a red warning, but it can miss problems that don't say so. When the statement allows a decimal error (such as 10^-6), decimal answers within that limit pass, with a warning that shows the limit. Interactive problems are not supported.
 
 ## Compile and run
 

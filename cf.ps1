@@ -201,9 +201,17 @@ function Invoke-CfTest {
             $reminder = 'several answers might be correct here'
             Write-Host "Warning: several answers might be correct (a guess; the statement does not say so)." -ForegroundColor Red
         }
+        $tolerance = $null
         if ($hints.Precision) {
-            if (-not $reminder) { $reminder = 'small decimal differences are allowed here' }
-            Write-Host "Warning: small decimal differences are allowed, but this only compares text." -ForegroundColor Red
+            $tolerance = Get-CfTolerance -Text $hints.Precision
+            $toleranceText = "10^$([Math]::Round([Math]::Log10($tolerance.Value)))"
+            if ($tolerance.Found) {
+                Write-Host "Warning: decimal answers pass if they are within $toleranceText, as the statement allows." -ForegroundColor Red
+            } else {
+                if (-not $reminder) { $reminder = 'the allowed decimal error is a guess' }
+                Write-Host "Warning: decimal answers pass if they are within $toleranceText (a guess; the limit could not be read)." -ForegroundColor Red
+            }
+            Write-Host "  `"$(Format-CfQuote -Text $hints.Precision)`"" -ForegroundColor Red
         }
         if ($hints.AnyCase) {
             Write-Host "Upper/lower case is ignored, as the statement allows." -ForegroundColor DarkGray
@@ -284,7 +292,11 @@ function Invoke-CfTest {
                         $expectedNorm = [regex]::Replace($expectedNorm, $freeCase, $toUpper)
                         $actualNorm = [regex]::Replace($actualNorm, $freeCase, $toUpper)
                     }
-                    if ($expectedNorm -cne $actualNorm) {
+                    $same = $expectedNorm -ceq $actualNorm
+                    if (-not $same -and $tolerance) {
+                        $same = Test-CfCloseText -Expected $expectedNorm -Actual $actualNorm -Tolerance $tolerance
+                    }
+                    if (-not $same) {
                         $verdict = 'Wrong Answer'
                     }
                 }
@@ -680,7 +692,12 @@ function Get-CfHintsFromHtml {
         )) { $hints.AnyAnswer = $sentence }
         if ($sentence -match "(?:\bnot|n't|\bno) (?:need|have|necessary|required|obliged)\b.{0,15}\b(?:minimi[sz]e|maximi[sz]e)\b") { $open = $true }
 
-        if (-not $hints.Precision -and $sentence -match '\b(?:absolute|relative)\b.{0,25}\berror\b') { $hints.Precision = $sentence }
+        if (-not $hints.Precision -and (
+            $sentence -match '\b(?:absolute|relative)\b.{0,25}\berror\b' -or
+            # "Your answer may differ from the correct one by at most 10^{-6}"
+            ($sentence -match '\b(?:error|precision|accuracy|accurate|tolerance|within|differs?|deviate)\b' -and
+             $sentence -match '\b10\s*\^?\s*\{?\s*[-\u2212\u2013]\s*\d|\b1\s*[eE]\s*-\s*\d')
+        )) { $hints.Precision = $sentence }
     }
 
     $hints.MaybeAnyAnswer = [bool]($open -and -not $hints.AnyAnswer -and
@@ -946,6 +963,65 @@ function Normalize-CfText {
 
     return ($result -join "`n")
 }
+function Get-CfTolerance {
+    param([string]$Text)
+
+    # Read the allowed error from the statement: 10^{-6}, 10 - 6 (old pages), 1e-6 or 0.000001.
+    $t = $Text -replace '[\u2010-\u2015\u2212]', '-' -replace '[{}$\\,]', ''
+    $value = 1e-6
+    $found = $false
+    if ($t -match '\b10\s*\^?\s*-\s*(?<exp>\d{1,2})\b' -or $t -match '\b1\s*[eE]\s*-\s*(?<exp>\d{1,2})\b') {
+        $value = [Math]::Pow(10, -[int]$matches['exp'])
+        $found = $true
+    } elseif ($t -match '\b0\.0*1\b') {
+        $value = [double]::Parse($matches[0], [System.Globalization.CultureInfo]::InvariantCulture)
+        $found = $true
+    }
+
+    $absolute = $t -match '\babsolute\b'
+    $relative = $t -match '\brelative\b'
+    if (-not $absolute -and -not $relative) { $absolute = $relative = $true }
+    return [pscustomobject]@{ Value = $value; Found = $found; Absolute = $absolute; Relative = $relative }
+}
+
+function Test-CfCloseText {
+    param(
+        [string]$Expected,
+        [string]$Actual,
+        $Tolerance
+    )
+
+    # Both texts are already normalized: one space between tokens, no blank lines.
+    $expectedLines = $Expected -split "`n"
+    $actualLines = $Actual -split "`n"
+    if ($expectedLines.Count -ne $actualLines.Count) { return $false }
+
+    $number = '^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$'
+    $culture = [System.Globalization.CultureInfo]::InvariantCulture
+
+    for ($i = 0; $i -lt $expectedLines.Count; $i++) {
+        $want = $expectedLines[$i] -split ' '
+        $got = $actualLines[$i] -split ' '
+        if ($want.Count -ne $got.Count) { return $false }
+
+        for ($k = 0; $k -lt $want.Count; $k++) {
+            if ($want[$k] -ceq $got[$k]) { continue }
+            # Two whole numbers must match exactly; only decimals get the allowed error.
+            if ($want[$k] -notmatch $number -or $got[$k] -notmatch $number) { return $false }
+            if ($want[$k] -notmatch '[.eE]' -and $got[$k] -notmatch '[.eE]') { return $false }
+
+            $a = [double]::Parse($want[$k], $culture)
+            $b = [double]::Parse($got[$k], $culture)
+            $allowed = 0.0
+            if ($Tolerance.Absolute) { $allowed = $Tolerance.Value }
+            if ($Tolerance.Relative) { $allowed = [Math]::Max($allowed, $Tolerance.Value * [Math]::Abs($a)) }
+            # The tiny extra covers rounding in this subtraction itself.
+            if ([Math]::Abs($a - $b) -gt $allowed * (1 + 1e-9) + [Math]::Abs($a) * 1e-15) { return $false }
+        }
+    }
+    return $true
+}
+
 function Format-CfQuote {
     param(
         [string]$Text,
