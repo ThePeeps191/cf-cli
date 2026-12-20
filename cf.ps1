@@ -175,6 +175,19 @@ function Invoke-CfTest {
             Write-Host "Samples: $($samples.Count) from $($samplesInfo.Url)" -ForegroundColor DarkGray
         }
 
+        # Allow some slack over the official limit, since this PC is not the judge.
+        $limitMs = [int]$samplesInfo.TimeLimitMs
+        $cpuLimitMs = 0
+        $wallLimitMs = $global:CfTestTimeoutMs
+        if ($limitMs -gt 0) {
+            $limitText = "$($limitMs / 1000) s"
+            $cpuLimitMs = $limitMs + 500
+            $wallLimitMs = [Math]::Max($wallLimitMs, $cpuLimitMs + 1000)
+            Write-Host "Time limit: $limitText" -ForegroundColor DarkGray
+        } else {
+            Write-Host "Time limit: not found, using $($wallLimitMs / 1000) s" -ForegroundColor DarkGray
+        }
+
         $runner = $null
         $exePath = $null
 
@@ -228,7 +241,7 @@ function Invoke-CfTest {
                     $inputText += "`n"
                 }
 
-                $res = Invoke-CfProgram -FilePath $runner.FilePath -Arguments $runner.Arguments -WorkingDirectory $workDir -InputText $inputText -Environment $runner.Environment -TimeoutMs $global:CfTestTimeoutMs
+                $res = Invoke-CfProgram -FilePath $runner.FilePath -Arguments $runner.Arguments -WorkingDirectory $workDir -InputText $inputText -Environment $runner.Environment -TimeoutMs $wallLimitMs -CpuLimitMs $cpuLimitMs
 
                 $verdict = 'Accepted'
                 if ($res.OutputLimit) {
@@ -237,6 +250,8 @@ function Invoke-CfTest {
                     $verdict = 'Time Limit Exceeded'
                 } elseif ($res.ExitCode -ne 0) {
                     $verdict = 'Runtime Error'
+                } elseif ($cpuLimitMs -gt 0 -and $res.CpuMs -gt $cpuLimitMs) {
+                    $verdict = 'Time Limit Exceeded'
                 } else {
                     $expectedNorm = Normalize-CfText -Text ([string]$sample.Output)
                     $actualNorm = Normalize-CfText -Text $res.StdOut
@@ -247,7 +262,11 @@ function Invoke-CfTest {
 
                 if ($verdict -eq 'Accepted') {
                     $passed++
-                    Write-Host ("  Test {0}: Accepted ({1} ms)" -f ($i + 1), $res.ElapsedMs) -ForegroundColor Green
+                    if ($limitMs -gt 0 -and $res.CpuMs -gt $limitMs) {
+                        Write-Host ("  Test {0}: Accepted ({1} ms), but over the {2} limit" -f ($i + 1), $res.ElapsedMs, $limitText) -ForegroundColor Yellow
+                    } else {
+                        Write-Host ("  Test {0}: Accepted ({1} ms)" -f ($i + 1), $res.ElapsedMs) -ForegroundColor Green
+                    }
                 } else {
                     $failedTests += ($i + 1)
                     Write-Host ("  Test {0}: {1} ({2} ms)" -f ($i + 1), $verdict, $res.ElapsedMs) -ForegroundColor Red
@@ -462,6 +481,7 @@ function Get-CfProblemSamples {
         }
     }
 
+    $oldCache = $null
     foreach ($candidate in $candidates) {
         $cacheFile = Join-Path $cacheDir ((Get-CfUrlHash -Url $candidate) + '.json')
 
@@ -470,7 +490,10 @@ function Get-CfProblemSamples {
                 $cached = Get-Content -LiteralPath $cacheFile -Raw -Encoding UTF8 | ConvertFrom-Json
                 $cachedSamples = @($cached.Samples)
                 if ($cachedSamples.Count -gt 0) {
-                    return [pscustomobject]@{ Url = $candidate; Samples = $cachedSamples; FromCache = $true }
+                    $info = [pscustomobject]@{ Url = $candidate; Samples = $cachedSamples; TimeLimitMs = $cached.TimeLimitMs; FromCache = $true }
+                    if ($cached.PSObject.Properties['TimeLimitMs']) { return $info }
+                    # Cached before time limits were saved: fetch again, but keep this as a fallback.
+                    if (-not $oldCache) { $oldCache = $info }
                 }
             } catch {}
         }
@@ -486,7 +509,8 @@ function Get-CfProblemSamples {
         $samples = Get-CfSamplesFromHtml -Html $html
         if (-not $samples -or $samples.Count -eq 0) { continue }
 
-        $payload = [pscustomobject]@{ Url = $candidate; Samples = $samples }
+        $timeLimitMs = Get-CfTimeLimitFromHtml -Html $html
+        $payload = [pscustomobject]@{ Url = $candidate; Samples = $samples; TimeLimitMs = $timeLimitMs }
         try {
             $payload | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $cacheFile -Encoding UTF8
         } catch {}
@@ -495,10 +519,10 @@ function Get-CfProblemSamples {
             try { Set-Content -LiteralPath $resolveFile -Value $candidate -Encoding ASCII } catch {}
         }
 
-        return [pscustomobject]@{ Url = $candidate; Samples = $samples; FromCache = $false }
+        return [pscustomobject]@{ Url = $candidate; Samples = $samples; TimeLimitMs = $timeLimitMs; FromCache = $false }
     }
 
-    return $null
+    return $oldCache
 }
 
 function Get-CfPage {
@@ -540,6 +564,17 @@ function Get-CfPage {
     }
 
     return $null
+}
+
+function Get-CfTimeLimitFromHtml {
+    param([string]$Html)
+
+    $match = [regex]::Match($Html, '(?s)<div class="time-limit"[^>]*>\s*<div class="property-title">.*?</div>\s*(?<value>\d+(?:\.\d+)?)\s*(?<unit>[a-z]*)')
+    if (-not $match.Success) { return $null }
+
+    $value = [double]::Parse($match.Groups['value'].Value, [System.Globalization.CultureInfo]::InvariantCulture)
+    if ($match.Groups['unit'].Value -notmatch '^(ms|milli)') { $value *= 1000 }
+    return [int]$value
 }
 
 function Get-CfSamplesFromHtml {
@@ -652,7 +687,8 @@ function Invoke-CfProgram {
         [string]$WorkingDirectory,
         [string]$InputText,
         [hashtable]$Environment,
-        [int]$TimeoutMs = 10000
+        [int]$TimeoutMs = 10000,
+        [int]$CpuLimitMs = 0
     )
 
     if ($null -eq $InputText) { $InputText = '' }
@@ -740,6 +776,7 @@ function Invoke-CfProgram {
                 break
             }
             if ($remaining -le 0) { $timedOut = $true; break }
+            if ($CpuLimitMs -gt 0 -and -not $process.HasExited -and $process.TotalProcessorTime.TotalMilliseconds -gt $CpuLimitMs) { $timedOut = $true; break }
 
             # Short waits keep Ctrl+C responsive.
             if ($inputTask) { $reading += $inputTask }
@@ -757,6 +794,7 @@ function Invoke-CfProgram {
             ExitCode = $process.ExitCode
             StdOut = $streams[0].Text.ToString()
             StdErr = $streams[1].Text.ToString()
+            CpuMs = [int]$process.TotalProcessorTime.TotalMilliseconds
             ElapsedMs = $stopwatch.ElapsedMilliseconds
         }
     } catch {

@@ -12,7 +12,7 @@ Clone the repo, then add this line to your PowerShell profile (`notepad $PROFILE
 . C:\Dev\cf-cli\cf.ps1
 ```
 
-Set your solutions folder (`$global:CfBaseDir`) and the time limit per sample (`$global:CfTestTimeoutMs`) at the top of `cf.ps1`.
+Set your solutions folder (`$global:CfBaseDir`) and the fallback time limit (`$global:CfTestTimeoutMs`) at the top of `cf.ps1`.
 
 ## Create files
 
@@ -36,6 +36,8 @@ cf test 67C https://codeforces.com/gym/105123/problem/C   # local 67C, samples f
 ```
 
 Solutions are looked up in `$global:CfBaseDir`, then the current folder. Samples are cached in `%TEMP%\cf-test-cache`.
+
+The problem's time limit is read from Codeforces and checked against CPU time, with 0.5 s of slack because your PC is not the judge. If no limit is found, the fallback limit applies.
 
 Output is compared with the sample line by line, ignoring blank lines and extra spaces. Case matters. Problems that accept several answers can show Wrong Answer for a valid solution, and interactive problems are not supported.
 
