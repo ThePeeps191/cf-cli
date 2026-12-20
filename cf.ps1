@@ -188,6 +188,24 @@ function Invoke-CfTest {
             Write-Host "Time limit: not found, using $($wallLimitMs / 1000) s" -ForegroundColor DarkGray
         }
 
+        $hints = $samplesInfo.Hints
+        $reminder = ''
+        if ($hints.AnyAnswer) {
+            $reminder = 'several answers can be correct here'
+            Write-Host "Warning: several answers can be correct, so Wrong Answer may be a false alarm." -ForegroundColor Red
+            Write-Host "  `"$(Format-CfQuote -Text $hints.AnyAnswer)`"" -ForegroundColor Red
+        } elseif ($hints.MaybeAnyAnswer) {
+            $reminder = 'several answers might be correct here'
+            Write-Host "Warning: several answers might be correct (a guess; the statement does not say so)." -ForegroundColor Red
+        }
+        if ($hints.Precision) {
+            if (-not $reminder) { $reminder = 'small decimal differences are allowed here' }
+            Write-Host "Warning: small decimal differences are allowed, but this only compares text." -ForegroundColor Red
+        }
+        if ($hints.AnyCase) {
+            Write-Host "Upper/lower case is ignored, as the statement allows." -ForegroundColor DarkGray
+        }
+
         $runner = $null
         $exePath = $null
 
@@ -232,6 +250,7 @@ function Invoke-CfTest {
         $workDir = Split-Path -Parent $file.Path
         $passed = 0
         $failedTests = @()
+        $wrongAnswer = $false
 
         try {
             for ($i = 0; $i -lt $samples.Count; $i++) {
@@ -255,6 +274,13 @@ function Invoke-CfTest {
                 } else {
                     $expectedNorm = Normalize-CfText -Text ([string]$sample.Output)
                     $actualNorm = Normalize-CfText -Text $res.StdOut
+                    if ($hints.AnyCase) {
+                        # If the statement only frees the case of YES/NO, leave other text strict.
+                        $freeCase = if ($hints.AnyCase -match '\b(?:yes|no)\b') { '(?i)\b(?:yes|no)\b' } else { '(?s).+' }
+                        $toUpper = { param($m) $m.Value.ToUpperInvariant() }
+                        $expectedNorm = [regex]::Replace($expectedNorm, $freeCase, $toUpper)
+                        $actualNorm = [regex]::Replace($actualNorm, $freeCase, $toUpper)
+                    }
                     if ($expectedNorm -cne $actualNorm) {
                         $verdict = 'Wrong Answer'
                     }
@@ -271,6 +297,7 @@ function Invoke-CfTest {
                     $failedTests += ($i + 1)
                     Write-Host ("  Test {0}: {1} ({2} ms)" -f ($i + 1), $verdict, $res.ElapsedMs) -ForegroundColor Red
                     if ($verdict -eq 'Wrong Answer') {
+                        $wrongAnswer = $true
                         Write-Host "    Input:" -ForegroundColor Yellow
                         Write-Host (Format-CfIndented -Text ([string]$sample.Input))
                         Write-Host "    Expected:" -ForegroundColor Yellow
@@ -299,6 +326,9 @@ function Invoke-CfTest {
             $allPassed = $false
             $failures += ("$name (test {0})" -f ($failedTests -join ', '))
             Write-Host ("Failed on test(s) {0} ({1}/{2} passed)" -f ($failedTests -join ', '), $passed, $samples.Count) -ForegroundColor Red
+            if ($wrongAnswer -and $reminder) {
+                Write-Host "Check it by hand: $reminder." -ForegroundColor Red
+            }
         }
     }
 
@@ -490,9 +520,9 @@ function Get-CfProblemSamples {
                 $cached = Get-Content -LiteralPath $cacheFile -Raw -Encoding UTF8 | ConvertFrom-Json
                 $cachedSamples = @($cached.Samples)
                 if ($cachedSamples.Count -gt 0) {
-                    $info = [pscustomobject]@{ Url = $candidate; Samples = $cachedSamples; TimeLimitMs = $cached.TimeLimitMs; FromCache = $true }
-                    if ($cached.PSObject.Properties['TimeLimitMs']) { return $info }
-                    # Cached before time limits were saved: fetch again, but keep this as a fallback.
+                    $info = [pscustomobject]@{ Url = $candidate; Samples = $cachedSamples; TimeLimitMs = $cached.TimeLimitMs; Hints = $cached.Hints; FromCache = $true }
+                    if ($cached.PSObject.Properties['Hints']) { return $info }
+                    # Cached by an older version that saved less: fetch again, but keep this as a fallback.
                     if (-not $oldCache) { $oldCache = $info }
                 }
             } catch {}
@@ -510,7 +540,8 @@ function Get-CfProblemSamples {
         if (-not $samples -or $samples.Count -eq 0) { continue }
 
         $timeLimitMs = Get-CfTimeLimitFromHtml -Html $html
-        $payload = [pscustomobject]@{ Url = $candidate; Samples = $samples; TimeLimitMs = $timeLimitMs }
+        $hints = Get-CfHintsFromHtml -Html $html
+        $payload = [pscustomobject]@{ Url = $candidate; Samples = $samples; TimeLimitMs = $timeLimitMs; Hints = $hints }
         try {
             $payload | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $cacheFile -Encoding UTF8
         } catch {}
@@ -519,7 +550,7 @@ function Get-CfProblemSamples {
             try { Set-Content -LiteralPath $resolveFile -Value $candidate -Encoding ASCII } catch {}
         }
 
-        return [pscustomobject]@{ Url = $candidate; Samples = $samples; TimeLimitMs = $timeLimitMs; FromCache = $false }
+        return [pscustomobject]@{ Url = $candidate; Samples = $samples; TimeLimitMs = $timeLimitMs; Hints = $hints; FromCache = $false }
     }
 
     return $oldCache
@@ -575,6 +606,73 @@ function Get-CfTimeLimitFromHtml {
     $value = [double]::Parse($match.Groups['value'].Value, [System.Globalization.CultureInfo]::InvariantCulture)
     if ($match.Groups['unit'].Value -notmatch '^(ms|milli)') { $value *= 1000 }
     return [int]$value
+}
+
+function Get-CfHintsFromHtml {
+    param([string]$Html)
+
+    # Each hint holds the sentence it came from, or '' if nothing was found.
+    $hints = [pscustomobject]@{ AnyCase = ''; AnyAnswer = ''; MaybeAnyAnswer = $false; Precision = '' }
+
+    $start = $Html.IndexOf('<div class="problem-statement">')
+    if ($start -lt 0) { return $hints }
+    $end = $Html.IndexOf('<script', $start)
+    if ($end -lt 0) { $end = $Html.Length }
+    $text = $Html.Substring($start, $end - $start)
+
+    # The input format and the samples say nothing about which outputs are accepted.
+    $text = [regex]::Replace($text, '(?s)<div class="(?:input-specification|sample-tests)">.*?(?=<div class="(?:output-specification|sample-tests|note)">|$)', "`n")
+    $text = [regex]::Match($text, '(?s)<div class="output-specification">.*').Value + "`n" + $text
+    $text = [regex]::Replace($text, '<br\s*/?>|</(?:div|p|li|ul|ol)>', "`n", 'IgnoreCase')
+    $text = [System.Net.WebUtility]::HtmlDecode([regex]::Replace($text, '<[^>]+>', ''))
+    $text = $text.Replace([string][char]0x2019, "'") -replace '\${3}|\\text\w*(?=\{)', '' -replace '[^\S\n]+', ' '
+
+    # Some problems accept several answers without saying so. Suspect it when the task is
+    # to build something and the output is a list or object, not a single best value.
+    $open = $Html -match '(?s)<span class="tag-box"[^>]*>\s*constructive algorithms\s*</span>'
+    $output = [regex]::Match($Html, '(?s)<div class="output-specification">(.*?)<div class="sample-tests">').Groups[1].Value -replace '<[^>]+>', ' ' -replace '\s+', ' '
+    $plain = [regex]::Replace($output, '[^.]*\b(?:any case|recogni[sz]ed)\b[^.]*', '')
+
+    $verb = '(?:print|output|find|display|write|give|report|return|construct|provide)'
+    $many = '(?:multiple|several|many|various|more than one|not unique|different (?:answers|solutions))'
+
+    foreach ($sentence in ($text -split '(?<=[.!?])\s+|\n+')) {
+        $sentence = $sentence.Trim()
+        if (-not $sentence) { continue }
+
+        if (-not $hints.AnyCase -and (
+            $sentence -match "\b(?:$verb(?:ed)?|answers?|letters?|characters?|yes)\b.*\bin (?:any|arbitrary) (?:letter )?(?:case|register)\b(?! of)" -or
+            $sentence -match '\b(?:letters?|characters?)\b.*\bin either case\b' -or
+            $sentence -match "\b$verb(?:ed)?\b.*\bin (?:either |any |both )?(?:upper|lower)(?:[ -]?case)? (?:or|and) (?:in )?(?:upper|lower)[ -]?case\b" -or
+            $sentence -match '\b(?:answers?|output|letters?|checker)\b.*\bcase[ -]insensitive\b' -or
+            $sentence -match "\bcase (?:of (?:the |each )?(?:letters?|characters?|answers?|output) )?(?:does not|doesn't|is not|isn't) (?:matter|important)\b"
+        )) { $hints.AnyCase = $sentence }
+
+        if (-not $hints.AnyAnswer -and $sentence -notmatch "(?:\b(?:not|never|without|cannot)|n't)\b[^,;]{0,20}\b$verb any\b" -and (
+            # "If there are multiple answers, print any of them"
+            $sentence -match "\b$many\b.*\b$verb\b.{0,30}\b(?:any|arbitrary|either)\b" -or
+            $sentence -match "\b$verb\b.{0,30}\b(?:any|arbitrary)\b.*\b$many\b" -or
+            # "Output any valid permutation"
+            $sentence -match '\b(?:print|output|display|write|construct) any\b' -or
+            $sentence -match "\b$verb any (?:one )?(?:of (?:them|these|those)|such|possible|valid|suitable|correct|optimal|good|appropriate|solution|answer|way)\b" -or
+            # "Any correct answer will be accepted"
+            $sentence -match '\bany\b.{0,40}\b(?:accepted|considered (?:as )?correct)\b' -or
+            # "Print the edges in any order"
+            $sentence -match '\b(?:print|output|display|write|report|list)(?:ed)?\b.*\bin (?:any|arbitrary) order\b' -or
+            # "Print the minimum and an example of an array that reaches it"
+            $sentence -match '\b(?:print|output)\b.*\b(?:an example of|one of (?:the |all )?(?:\w+ )?(?:possible|valid|correct|suitable|optimal))\b'
+        )) { $hints.AnyAnswer = $sentence }
+        if ($sentence -match "(?:\bnot|n't|\bno) (?:need|have|necessary|required|obliged)\b.{0,15}\b(?:minimi[sz]e|maximi[sz]e)\b") { $open = $true }
+
+        if (-not $hints.Precision -and $sentence -match '\b(?:absolute|relative)\b.{0,25}\berror\b') { $hints.Precision = $sentence }
+    }
+
+    $hints.MaybeAnyAnswer = [bool]($open -and -not $hints.AnyAnswer -and
+        $plain -match '\b(?:integers|numbers|permutation|array|sequence|string|strings|edges|indices|pairs|lines|description|describing)\b' -and
+        $plain -notmatch '\b(?:single|one|only|an) (?:integer|number|line)\b(?! \$*[a-z]\$*\b)|\b(?:minimum|maximum|minimal|maximal|smallest|largest|total number)\b' -and
+        $text -notmatch '\blexicographically\b')
+
+    return $hints
 }
 
 function Get-CfSamplesFromHtml {
@@ -832,6 +930,16 @@ function Normalize-CfText {
 
     return ($result -join "`n")
 }
+function Format-CfQuote {
+    param(
+        [string]$Text,
+        [int]$MaxLength = 160
+    )
+
+    if ($Text.Length -gt $MaxLength) { return $Text.Substring(0, $MaxLength).TrimEnd() + '...' }
+    return $Text
+}
+
 function Format-CfIndented {
     param(
         [string]$Text,

@@ -39,7 +39,9 @@ Solutions are looked up in `$global:CfBaseDir`, then the current folder. Samples
 
 The problem's time limit is read from Codeforces and checked against CPU time, with 0.5 s of slack because your PC is not the judge. If no limit is found, the fallback limit applies.
 
-Output is compared with the sample line by line, ignoring blank lines and extra spaces. Case matters. Problems that accept several answers can show Wrong Answer for a valid solution, and interactive problems are not supported.
+Output is compared with the sample line by line, ignoring blank lines and extra spaces. Case matters, unless the statement says the answer can be printed in any case.
+
+Problems that accept several answers can show Wrong Answer for a valid solution. `cf test` looks for this in the statement ("print any of them", "in any order") and shows a red warning, but it can miss problems that don't say so. It also warns when small decimal differences are allowed. Interactive problems are not supported.
 
 ## Compile and run
 
