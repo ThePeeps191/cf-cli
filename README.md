@@ -31,11 +31,12 @@ cf test 67C              # uses 67C.cpp, or 67C.py if there is no .cpp
 cf test 67C py           # force Python
 cf test 67A-C            # test several problems
 cf test 67C --refresh    # download the samples again
+cf test 67C --cache      # keep the samples after this run even if it passes
 cf test https://codeforces.com/contest/2295/problem/C
 cf test 67C https://codeforces.com/gym/105123/problem/C   # local 67C, samples from the URL
 ```
 
-Solutions are looked up in `$global:CfBaseDir`, then the current folder. Samples are cached in `%TEMP%\cf-test-cache`.
+Solutions are looked up in `$global:CfBaseDir`, then the current folder. Samples are saved in `%TEMP%\cf-test-cache` until the solution passes them all, then deleted. With `--cache`, that run does not delete them.
 
 The problem's time limit is read from Codeforces and checked against CPU time, with 0.5 s of slack because your PC is not the judge. If no limit is found, the fallback limit applies.
 

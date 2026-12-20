@@ -325,6 +325,12 @@ function Invoke-CfTest {
 
         if ($failedTests.Count -eq 0) {
             Write-Host ("Accepted ({0}/{0})" -f $samples.Count) -ForegroundColor Green
+            # Saved samples are for retrying a failing solution, so drop them once it passes.
+            if (-not $parsed.Keep) {
+                foreach ($cacheFile in $samplesInfo.CacheFiles) {
+                    if ($cacheFile) { Remove-Item -LiteralPath $cacheFile -Force -ErrorAction SilentlyContinue }
+                }
+            }
         } else {
             $allPassed = $false
             $failures += ("$name (test {0})" -f ($failedTests -join ', '))
@@ -359,7 +365,8 @@ function Parse-CfTestArguments {
             "  cf test 67A-C",
             "  cf test https://codeforces.com/contest/2295/problem/C",
             "  cf test 67C https://codeforces.com/gym/105123/problem/C",
-            "  cf test 67C --refresh"
+            "  cf test 67C --refresh   (download the samples again)",
+            "  cf test 67C --cache     (keep the samples after this run even if it passes)"
         ) -join "`n"
         return [pscustomobject]@{ Error = $usage }
     }
@@ -367,11 +374,16 @@ function Parse-CfTestArguments {
     $urlToken = $null
     $ext = $null
     $refresh = $false
+    $keep = $false
     $specTokens = @()
 
     foreach ($token in $tokens) {
         if ($token -match '^(?:--?refresh|refresh)$') {
             $refresh = $true
+            continue
+        }
+        if ($token -match '^(?:--?cache|cache)$') {
+            $keep = $true
             continue
         }
         if ($token -match '^(?:https?://)?(?:[A-Za-z0-9-]+\.)*codeforces\.com(?:/|$)') {
@@ -434,6 +446,7 @@ function Parse-CfTestArguments {
         Ext = $ext
         Url = $url
         Refresh = $refresh
+        Keep = $keep
         Error = $null
     }
 }
@@ -523,7 +536,7 @@ function Get-CfProblemSamples {
                 $cached = Get-Content -LiteralPath $cacheFile -Raw -Encoding UTF8 | ConvertFrom-Json
                 $cachedSamples = @($cached.Samples)
                 if ($cachedSamples.Count -gt 0) {
-                    $info = [pscustomobject]@{ Url = $candidate; Samples = $cachedSamples; TimeLimitMs = $cached.TimeLimitMs; Hints = $cached.Hints; FromCache = $true }
+                    $info = [pscustomobject]@{ Url = $candidate; Samples = $cachedSamples; TimeLimitMs = $cached.TimeLimitMs; Hints = $cached.Hints; FromCache = $true; CacheFiles = @($cacheFile, $resolveFile) }
                     if ($cached.PSObject.Properties['Hints']) { return $info }
                     # Cached by an older version that saved less: fetch again, but keep this as a fallback.
                     if (-not $oldCache) { $oldCache = $info }
@@ -553,7 +566,7 @@ function Get-CfProblemSamples {
             try { Set-Content -LiteralPath $resolveFile -Value $candidate -Encoding ASCII } catch {}
         }
 
-        return [pscustomobject]@{ Url = $candidate; Samples = $samples; TimeLimitMs = $timeLimitMs; Hints = $hints; FromCache = $false }
+        return [pscustomobject]@{ Url = $candidate; Samples = $samples; TimeLimitMs = $timeLimitMs; Hints = $hints; FromCache = $false; CacheFiles = @($cacheFile, $resolveFile) }
     }
 
     return $oldCache
