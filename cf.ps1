@@ -7,6 +7,9 @@ function gpp {
         [string]$version = "20"
     )
 
+    # "gpp file" means "gpp file.cpp"
+    if ($file -and -not [System.IO.Path]::GetExtension($file)) { $file += '.cpp' }
+
     # Select C++ standard
     switch ($version) {
         "11" { $std = "-std=gnu++11" }

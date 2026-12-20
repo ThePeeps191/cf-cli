@@ -47,5 +47,6 @@ Problems that accept several answers can show Wrong Answer for a valid solution.
 
 ```powershell
 gpp a.cpp       # C++20
+gpp a           # same, .cpp is added for you
 gpp a.cpp 17    # C++11, 14 or 17
 ```
