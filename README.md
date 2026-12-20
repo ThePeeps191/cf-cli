@@ -1,0 +1,47 @@
+# cf-cli
+
+PowerShell commands for competitive programming: create Codeforces solution files, and test them against the problem's samples.
+
+Needs Windows PowerShell 5.1, `g++` on PATH, VS Code's `code` command, and Python for `.py` solutions.
+
+## Install
+
+Clone the repo, then add this line to your PowerShell profile (`notepad $PROFILE`), using the path you cloned to:
+
+```powershell
+. C:\Dev\cf-cli\cf.ps1
+```
+
+Set your solutions folder (`$global:CfBaseDir`) and the time limit per sample (`$global:CfTestTimeoutMs`) at the top of `cf.ps1`.
+
+## Create files
+
+```powershell
+cf 67C      # creates 67C.cpp and opens it in VS Code
+cf 67 C     # same
+cf 67A-F    # creates 67A.cpp to 67F.cpp
+```
+
+Existing files are opened, not overwritten.
+
+## Test against samples
+
+```powershell
+cf test 67C              # uses 67C.cpp, or 67C.py if there is no .cpp
+cf test 67C py           # force Python
+cf test 67A-C            # test several problems
+cf test 67C --refresh    # download the samples again
+cf test https://codeforces.com/contest/2295/problem/C
+cf test 67C https://codeforces.com/gym/105123/problem/C   # local 67C, samples from the URL
+```
+
+Solutions are looked up in `$global:CfBaseDir`, then the current folder. Samples are cached in `%TEMP%\cf-test-cache`.
+
+Output is compared with the sample line by line, ignoring blank lines and extra spaces. Case matters. Problems that accept several answers can show Wrong Answer for a valid solution, and interactive problems are not supported.
+
+## Compile and run
+
+```powershell
+gpp a.cpp       # C++20
+gpp a.cpp 17    # C++11, 14 or 17
+```

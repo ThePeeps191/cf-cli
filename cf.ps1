@@ -1,0 +1,816 @@
+$global:CfBaseDir = "C:\Dev\CompetitiveProgramming\2526\Codeforces"
+$global:CfTestTimeoutMs = 10000
+
+function gpp {
+    param(
+        [string]$file,
+        [string]$version = "20"
+    )
+
+    # Select C++ standard
+    switch ($version) {
+        "11" { $std = "-std=gnu++11" }
+        "14" { $std = "-std=gnu++14" }
+        "17" { $std = "-std=gnu++17" }
+        default { $std = "-std=gnu++20" }
+    }
+
+    # Compile
+    g++ $file $std -pipe -Wall -Wextra -Wshadow -o a.exe
+
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "Compilation successful! ($std)" -ForegroundColor Green
+        ./a.exe
+    } else {
+        Write-Host "Compilation failed! ($std)" -ForegroundColor Red
+    }
+}
+
+function cf {
+    param(
+        [Parameter(Mandatory=$true)][string]$num,
+        [string]$rangeSpec,
+        [Parameter(ValueFromRemainingArguments=$true)][string[]]$rest
+    )
+
+    if ($num -ieq 'test') {
+        $testArgs = @()
+        if (-not [string]::IsNullOrWhiteSpace($rangeSpec)) { $testArgs += $rangeSpec }
+        if ($rest) { $testArgs += $rest }
+        Invoke-CfTest -Arguments $testArgs
+        return
+    }
+
+    if ($rest -and $rest.Count -gt 0) {
+        Write-Host "Usage: cf <problemNumber> <LETTER|LETTER-LETTER>" -ForegroundColor Yellow
+        return
+    }
+
+    $baseDir = $global:CfBaseDir
+
+    # Accept both spaced ("67 C", "67 A-C") and combined ("67C", "67A-C") forms
+    if ([string]::IsNullOrWhiteSpace($rangeSpec)) {
+        $spec = $num.Trim()
+    } else {
+        $spec = "$num $rangeSpec".Trim()
+    }
+
+    if ($spec -match '^(\d+)\s*([A-Za-z](?:\s*-\s*[A-Za-z])?)$') {
+        $num = $matches[1]
+        # Normalize range spec to uppercase and remove whitespace
+        $rs = ($matches[2] -replace '\s', '').ToUpper()
+    } else {
+        Write-Host "Usage: cf <problemNumber> <LETTER>      e.g. cf 2173 C   or cf 2173C" -ForegroundColor Yellow
+        Write-Host "       cf <problemNumber> <LETTER-LETTER> e.g. cf 2173 A-F or cf 2173A-F" -ForegroundColor Yellow
+        return
+    }
+
+    $filesToOpen = @()
+
+    if ($rs -match '^([A-Z])\-([A-Z])$') {
+        # Range like A-F
+        $start = $matches[1]
+        $end = $matches[2]
+        $sVal = [int][char]$start
+        $eVal = [int][char]$end
+        # allow reversed ranges like F-A
+        if ($sVal -gt $eVal) { $tmp=$sVal; $sVal=$eVal; $eVal=$tmp }
+        for ($c = $sVal; $c -le $eVal; $c++) {
+            $letter = [char]$c
+            $fname = "${num}${letter}.cpp"
+            $full = Join-Path $baseDir $fname
+            if (-not (Test-Path $full)) {
+                New-Item -ItemType File -Path $full | Out-Null
+            }
+            $filesToOpen += $full
+        }
+    } elseif ($rs -match '^[A-Z]$') {
+        # Single letter like C
+        $letter = $rs
+        $fname = "${num}${letter}.cpp"
+        $full = Join-Path $baseDir $fname
+        if (-not (Test-Path $full)) {
+            New-Item -ItemType File -Path $full | Out-Null
+        }
+        $filesToOpen += $full
+    } else {
+        Write-Host "Usage: cf <problemNumber> <LETTER>   e.g. cf 2173 C" -ForegroundColor Yellow
+        Write-Host "       cf <problemNumber> <LETTER-LETTER> e.g. cf 2173 A-F" -ForegroundColor Yellow
+        return
+    }
+
+    if ($filesToOpen.Count -gt 0) {
+        # Open all created files in VS Code
+        & code @filesToOpen
+        Write-Host "Files created and opened!" -ForegroundColor Green
+    } else {
+        # nothing to open (shouldn't normally happen)
+        Write-Host "No files created/opened." -ForegroundColor Yellow
+    }
+}
+
+function Invoke-CfTest {
+    param([string[]]$Arguments)
+
+    $parsed = Parse-CfTestArguments -Arguments $Arguments
+    if ($parsed.Error) {
+        Write-Host $parsed.Error -ForegroundColor Yellow
+        return
+    }
+
+    if ($parsed.EndIndex -and $parsed.Url) {
+        Write-Host "A URL override cannot be combined with a problem range." -ForegroundColor Yellow
+        return
+    }
+
+    $problems = @()
+    if ($parsed.EndIndex) {
+        $sVal = [int][char]$parsed.Index
+        $eVal = [int][char]$parsed.EndIndex
+        if ($sVal -gt $eVal) { $tmp = $sVal; $sVal = $eVal; $eVal = $tmp }
+        for ($c = $sVal; $c -le $eVal; $c++) {
+            $problems += [pscustomobject]@{ Id = $parsed.Id; Index = [string][char]$c; Url = $null }
+        }
+    } else {
+        $problems += [pscustomobject]@{ Id = $parsed.Id; Index = $parsed.Index; Url = $parsed.Url }
+    }
+
+    $allPassed = $true
+    $failures = @()
+
+    foreach ($problem in $problems) {
+        $name = "$($problem.Id)$($problem.Index)"
+        if ($problems.Count -gt 1) {
+            Write-Host ""
+            Write-Host "=== $name ===" -ForegroundColor Cyan
+        }
+
+        $file = Get-CfSourceFile -BaseDir $global:CfBaseDir -Name $name -Ext $parsed.Ext
+        if (-not $file) {
+            if ($parsed.Ext) {
+                Write-Host "Could not find $name.$($parsed.Ext) in $global:CfBaseDir or the current directory." -ForegroundColor Red
+            } else {
+                Write-Host "Could not find $name.cpp or $name.py in $global:CfBaseDir or the current directory." -ForegroundColor Red
+            }
+            $allPassed = $false
+            $failures += "$name (missing source)"
+            continue
+        }
+
+        Write-Host "Source: $($file.Path)" -ForegroundColor DarkGray
+
+        $samplesInfo = Get-CfProblemSamples -Id $problem.Id -Index $problem.Index -Url $problem.Url -Refresh:$parsed.Refresh
+        if (-not $samplesInfo) {
+            Write-Host "Could not fetch sample tests from Codeforces." -ForegroundColor Red
+            Write-Host "Try passing the problem URL directly, e.g. cf test $name https://codeforces.com/contest/123/problem/$($problem.Index)" -ForegroundColor Yellow
+            $allPassed = $false
+            $failures += "$name (no samples)"
+            continue
+        }
+
+        $samples = @($samplesInfo.Samples)
+        if ($samplesInfo.FromCache) {
+            Write-Host "Samples: $($samples.Count) (cached)" -ForegroundColor DarkGray
+        } else {
+            Write-Host "Samples: $($samples.Count) from $($samplesInfo.Url)" -ForegroundColor DarkGray
+        }
+
+        $runner = $null
+        $exePath = $null
+
+        if ($file.Ext -eq 'cpp') {
+            if (-not (Get-Command g++ -ErrorAction SilentlyContinue)) {
+                Write-Host "g++ was not found in PATH." -ForegroundColor Red
+                $allPassed = $false
+                $failures += "$name (no g++)"
+                continue
+            }
+
+            $tempDir = Join-Path $env:TEMP 'cf-test'
+            if (-not (Test-Path -LiteralPath $tempDir)) {
+                New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+            }
+            $exePath = Join-Path $tempDir ("{0}_{1}.exe" -f $name, [guid]::NewGuid().ToString('N').Substring(0, 8))
+            Write-Host "Compiling $($file.Path) ..." -ForegroundColor DarkGray
+            $compileOut = & g++ $file.Path -std=gnu++20 -O2 -pipe -o $exePath 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "Compilation failed:" -ForegroundColor Red
+                $compileOut | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+                $allPassed = $false
+                $failures += "$name (compile error)"
+                continue
+            }
+            $runner = [pscustomobject]@{ FilePath = $exePath; Arguments = ''; Environment = $null }
+        } else {
+            $python = Get-CfPythonCommand
+            if (-not $python) {
+                Write-Host "Python was not found in PATH (tried python and py)." -ForegroundColor Red
+                $allPassed = $false
+                $failures += "$name (no python)"
+                continue
+            }
+            $runner = [pscustomobject]@{
+                FilePath = $python
+                Arguments = ('"{0}"' -f $file.Path)
+                Environment = @{ PYTHONIOENCODING = 'utf-8' }
+            }
+        }
+
+        $workDir = Split-Path -Parent $file.Path
+        $passed = 0
+        $failedTests = @()
+
+        try {
+            for ($i = 0; $i -lt $samples.Count; $i++) {
+                $sample = $samples[$i]
+                $inputText = [string]$sample.Input
+                if ($inputText.Length -gt 0 -and -not $inputText.EndsWith("`n")) {
+                    $inputText += "`n"
+                }
+
+                $res = Invoke-CfProgram -FilePath $runner.FilePath -Arguments $runner.Arguments -WorkingDirectory $workDir -InputText $inputText -Environment $runner.Environment -TimeoutMs $global:CfTestTimeoutMs
+
+                $verdict = 'Accepted'
+                if ($res.OutputLimit) {
+                    $verdict = 'Output Limit Exceeded'
+                } elseif ($res.TimedOut) {
+                    $verdict = 'Time Limit Exceeded'
+                } elseif ($res.ExitCode -ne 0) {
+                    $verdict = 'Runtime Error'
+                } else {
+                    $expectedNorm = Normalize-CfText -Text ([string]$sample.Output)
+                    $actualNorm = Normalize-CfText -Text $res.StdOut
+                    if ($expectedNorm -cne $actualNorm) {
+                        $verdict = 'Wrong Answer'
+                    }
+                }
+
+                if ($verdict -eq 'Accepted') {
+                    $passed++
+                    Write-Host ("  Test {0}: Accepted ({1} ms)" -f ($i + 1), $res.ElapsedMs) -ForegroundColor Green
+                } else {
+                    $failedTests += ($i + 1)
+                    Write-Host ("  Test {0}: {1} ({2} ms)" -f ($i + 1), $verdict, $res.ElapsedMs) -ForegroundColor Red
+                    if ($verdict -eq 'Wrong Answer') {
+                        Write-Host "    Input:" -ForegroundColor Yellow
+                        Write-Host (Format-CfIndented -Text ([string]$sample.Input))
+                        Write-Host "    Expected:" -ForegroundColor Yellow
+                        Write-Host (Format-CfIndented -Text ([string]$sample.Output))
+                        Write-Host "    Got:" -ForegroundColor Yellow
+                        Write-Host (Format-CfIndented -Text $res.StdOut)
+                    } elseif ($verdict -eq 'Runtime Error') {
+                        Write-Host "    Exit code: $($res.ExitCode)" -ForegroundColor Yellow
+                        if ($res.StdErr) {
+                            Write-Host "    Stderr:" -ForegroundColor Yellow
+                            Write-Host (Format-CfIndented -Text $res.StdErr)
+                        }
+                    }
+                    if ($verdict -ne 'Wrong Answer') { break }
+                }
+            }
+        } finally {
+            if ($exePath -and (Test-Path -LiteralPath $exePath)) {
+                try { Remove-Item -LiteralPath $exePath -Force -ErrorAction SilentlyContinue } catch {}
+            }
+        }
+
+        if ($failedTests.Count -eq 0) {
+            Write-Host ("Accepted ({0}/{0})" -f $samples.Count) -ForegroundColor Green
+        } else {
+            $allPassed = $false
+            $failures += ("$name (test {0})" -f ($failedTests -join ', '))
+            Write-Host ("Failed on test(s) {0} ({1}/{2} passed)" -f ($failedTests -join ', '), $passed, $samples.Count) -ForegroundColor Red
+        }
+    }
+
+    if ($problems.Count -gt 1) {
+        Write-Host ""
+        if ($allPassed) {
+            Write-Host "All problems passed." -ForegroundColor Green
+        } else {
+            Write-Host ("Failed: {0}" -f ($failures -join '; ')) -ForegroundColor Red
+        }
+    }
+}
+
+function Parse-CfTestArguments {
+    param([string[]]$Arguments)
+
+    $tokens = @($Arguments | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($tokens.Count -eq 0) {
+        $usage = @(
+            "Usage: cf test <problem> [problemUrl] [cpp|py]",
+            "  cf test 67C",
+            "  cf test 67 C",
+            "  cf test 67C.cpp",
+            "  cf test 67 C cpp",
+            "  cf test 67A-C",
+            "  cf test https://codeforces.com/contest/2295/problem/C",
+            "  cf test 67C https://codeforces.com/gym/105123/problem/C",
+            "  cf test 67C --refresh"
+        ) -join "`n"
+        return [pscustomobject]@{ Error = $usage }
+    }
+
+    $urlToken = $null
+    $ext = $null
+    $refresh = $false
+    $specTokens = @()
+
+    foreach ($token in $tokens) {
+        if ($token -match '^(?:--?refresh|refresh)$') {
+            $refresh = $true
+            continue
+        }
+        if ($token -match '^(?:https?://)?(?:[A-Za-z0-9-]+\.)*codeforces\.com(?:/|$)') {
+            $urlToken = $token
+            continue
+        }
+        if ($token -match '^https?://') {
+            return [pscustomobject]@{ Error = "Unsupported URL (only codeforces.com is supported): $token" }
+        }
+        if ($token -match '^\.?(?<ext>cpp|c\+\+|py|python3?)$') {
+            $ext = ConvertTo-CfExtension -Value $matches['ext']
+            continue
+        }
+        $specTokens += $token
+    }
+
+    $id = $null
+    $index = $null
+    $endIndex = $null
+    $spec = ($specTokens -join ' ').Trim()
+
+    if ($spec) {
+        if ($spec -match '^(?<id>\d+)\s*(?<index>[A-Za-z]\d?)(?:\s*-\s*(?<end>[A-Za-z]\d?))?(?:\s*\.?(?<ext>cpp|c\+\+|py|python3?))?$') {
+            $id = $matches['id']
+            $index = $matches['index'].ToUpper()
+            if ($matches['end']) { $endIndex = $matches['end'].ToUpper() }
+            if ($matches['ext'] -and -not $ext) {
+                $ext = ConvertTo-CfExtension -Value $matches['ext']
+            }
+        } else {
+            return [pscustomobject]@{ Error = "Could not parse '$spec'. Try: cf test 67C / cf test 67 C / cf test 67C.cpp / cf test 67 C cpp" }
+        }
+    }
+
+    $url = $null
+    if ($urlToken) {
+        $resolved = Resolve-CfProblemUrl -Url $urlToken
+        if (-not $resolved) {
+            return [pscustomobject]@{ Error = "Could not parse Codeforces URL: $urlToken" }
+        }
+        $url = $resolved.Url
+        if (-not $id) {
+            $id = $resolved.Id
+            $index = $resolved.Index
+        }
+    }
+
+    if (-not $id) {
+        return [pscustomobject]@{ Error = "No problem specified. Try: cf test 67C" }
+    }
+
+    if ($endIndex -and ($index.Length -gt 1 -or $endIndex.Length -gt 1)) {
+        return [pscustomobject]@{ Error = "Ranges are only supported for single-letter problem indices." }
+    }
+
+    return [pscustomobject]@{
+        Id = $id
+        Index = $index
+        EndIndex = $endIndex
+        Ext = $ext
+        Url = $url
+        Refresh = $refresh
+        Error = $null
+    }
+}
+
+function ConvertTo-CfExtension {
+    param([string]$Value)
+    $v = $Value.ToLowerInvariant()
+    if ($v -eq 'python' -or $v -eq 'python3') { return 'py' }
+    if ($v -eq 'c++') { return 'cpp' }
+    return $v
+}
+
+function Resolve-CfProblemUrl {
+    param([string]$Url)
+
+    $value = $Url.Trim()
+    if ($value -notmatch '^https?://') { $value = "https://$value" }
+
+    try { $uri = [System.Uri]$value } catch { return $null }
+    if ($uri.Host -notmatch '(^|\.)codeforces\.com$') { return $null }
+
+    $path = $uri.AbsolutePath.TrimEnd('/')
+
+    if ($path -match '^/problemset/problem/(?<id>\d+)/(?<index>[A-Za-z]\d*)$') {
+        $idx = $matches['index'].ToUpper()
+        return [pscustomobject]@{ Url = "https://codeforces.com/problemset/problem/$($matches['id'])/$idx"; Id = $matches['id']; Index = $idx }
+    }
+    if ($path -match '^/contest/(?<id>\d+)/problem/(?<index>[A-Za-z]\d*)$') {
+        $idx = $matches['index'].ToUpper()
+        return [pscustomobject]@{ Url = "https://codeforces.com/contest/$($matches['id'])/problem/$idx"; Id = $matches['id']; Index = $idx }
+    }
+    if ($path -match '^/gym/(?<id>\d+)/problem/(?<index>[A-Za-z]\d*)$') {
+        $idx = $matches['index'].ToUpper()
+        return [pscustomobject]@{ Url = "https://codeforces.com/gym/$($matches['id'])/problem/$idx"; Id = $matches['id']; Index = $idx }
+    }
+    if ($path -match '^/problemset/gymProblem/(?<id>\d+)/(?<index>[A-Za-z]\d*)$') {
+        $idx = $matches['index'].ToUpper()
+        return [pscustomobject]@{ Url = "https://codeforces.com/problemset/gymProblem/$($matches['id'])/$idx"; Id = $matches['id']; Index = $idx }
+    }
+    if ($path -match '^/group/(?<group>[^/]+)/contest/(?<id>\d+)/problem/(?<index>[A-Za-z]\d*)$') {
+        $idx = $matches['index'].ToUpper()
+        return [pscustomobject]@{ Url = "https://codeforces.com/group/$($matches['group'])/contest/$($matches['id'])/problem/$idx"; Id = $matches['id']; Index = $idx }
+    }
+
+    return $null
+}
+
+function Get-CfProblemSamples {
+    param(
+        [string]$Id,
+        [string]$Index,
+        [string]$Url,
+        [switch]$Refresh
+    )
+
+    $cacheDir = Join-Path $env:TEMP 'cf-test-cache'
+    if (-not (Test-Path -LiteralPath $cacheDir)) {
+        New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+    }
+
+    $resolveFile = $null
+    $candidates = @()
+
+    if ($Url) {
+        $candidates = @($Url)
+    } else {
+        $resolveFile = Join-Path $cacheDir ("resolve_{0}_{1}.txt" -f $Id, $Index)
+        if (Test-Path -LiteralPath $resolveFile) {
+            $cachedUrl = (Get-Content -LiteralPath $resolveFile -Raw).Trim()
+            if ($cachedUrl) { $candidates += $cachedUrl }
+        }
+        foreach ($candidate in @(
+            "https://codeforces.com/problemset/problem/$Id/$Index",
+            "https://codeforces.com/contest/$Id/problem/$Index",
+            "https://codeforces.com/gym/$Id/problem/$Index"
+        )) {
+            if ($candidates -notcontains $candidate) { $candidates += $candidate }
+        }
+    }
+
+    foreach ($candidate in $candidates) {
+        $cacheFile = Join-Path $cacheDir ((Get-CfUrlHash -Url $candidate) + '.json')
+
+        if (-not $Refresh -and (Test-Path -LiteralPath $cacheFile)) {
+            try {
+                $cached = Get-Content -LiteralPath $cacheFile -Raw -Encoding UTF8 | ConvertFrom-Json
+                $cachedSamples = @($cached.Samples)
+                if ($cachedSamples.Count -gt 0) {
+                    return [pscustomobject]@{ Url = $candidate; Samples = $cachedSamples; FromCache = $true }
+                }
+            } catch {}
+        }
+
+        Write-Host "Fetching samples: $candidate" -ForegroundColor DarkGray
+        $html = Get-CfPage -Url $candidate
+        if (-not $html) { continue }
+
+        if ($html -match '(?i)this is an interactive problem') {
+            Write-Host "Note: this is an interactive problem; sample tests may not be runnable locally." -ForegroundColor Yellow
+        }
+
+        $samples = Get-CfSamplesFromHtml -Html $html
+        if (-not $samples -or $samples.Count -eq 0) { continue }
+
+        $payload = [pscustomobject]@{ Url = $candidate; Samples = $samples }
+        try {
+            $payload | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $cacheFile -Encoding UTF8
+        } catch {}
+
+        if ($resolveFile) {
+            try { Set-Content -LiteralPath $resolveFile -Value $candidate -Encoding ASCII } catch {}
+        }
+
+        return [pscustomobject]@{ Url = $candidate; Samples = $samples; FromCache = $false }
+    }
+
+    return $null
+}
+
+function Get-CfPage {
+    param([string]$Url)
+
+    try {
+        [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
+    } catch {}
+
+    $userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+    $headers = @{
+        'User-Agent' = $userAgent
+        'Accept' = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+        'Accept-Language' = 'en-US,en;q=0.9'
+    }
+
+    try {
+        $response = Invoke-WebRequest -Uri $Url -UseBasicParsing -Headers $headers -TimeoutSec 30 -ErrorAction Stop
+        $content = [string]$response.Content
+        if ($content -and $content -notmatch '<title>Just a moment\.\.\.</title>') {
+            return $content
+        }
+    } catch {}
+
+    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+    if ($curl) {
+        $tempFile = Join-Path $env:TEMP ("cf-page-" + [guid]::NewGuid().ToString('N') + ".html")
+        try {
+            & $curl.Source -sL --max-time 30 -A $userAgent -o $tempFile $Url 2>$null
+            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tempFile)) {
+                $content = Get-Content -LiteralPath $tempFile -Raw -Encoding UTF8
+                if ($content -and $content -notmatch '<title>Just a moment\.\.\.</title>') {
+                    return [string]$content
+                }
+            }
+        } catch {} finally {
+            try { Remove-Item -LiteralPath $tempFile -Force -ErrorAction SilentlyContinue } catch {}
+        }
+    }
+
+    return $null
+}
+
+function Get-CfSamplesFromHtml {
+    param([string]$Html)
+
+    if ([string]::IsNullOrWhiteSpace($Html)) { return $null }
+
+    $inputPattern = '(?s)<div class="input"[^>]*>.*?<pre(?<attrs>(?:[^>"]|"[^"]*")*)>(?<content>.*?)</pre>'
+    $outputPattern = '(?s)<div class="output"[^>]*>.*?<pre(?<attrs>(?:[^>"]|"[^"]*")*)>(?<content>.*?)</pre>'
+
+    $inputs = [regex]::Matches($Html, $inputPattern)
+    $outputs = [regex]::Matches($Html, $outputPattern)
+
+    if ($inputs.Count -eq 0 -or $inputs.Count -ne $outputs.Count) { return $null }
+
+    $samples = @()
+    for ($i = 0; $i -lt $inputs.Count; $i++) {
+        $samples += [pscustomobject]@{
+            Input = ConvertFrom-CfSampleHtml -Html $inputs[$i].Groups['content'].Value -Attributes $inputs[$i].Groups['attrs'].Value
+            Output = ConvertFrom-CfSampleHtml -Html $outputs[$i].Groups['content'].Value -Attributes $outputs[$i].Groups['attrs'].Value
+        }
+    }
+    return $samples
+}
+
+function ConvertFrom-CfSampleHtml {
+    param(
+        [string]$Html,
+        [string]$Attributes = ''
+    )
+
+    if ($Attributes) {
+        $dataMatch = [regex]::Match($Attributes, 'data-content="(?<value>[^"]*)"')
+        if ($dataMatch.Success) {
+            $text = [System.Net.WebUtility]::HtmlDecode($dataMatch.Groups['value'].Value)
+            return Format-CfSampleText -Text $text
+        }
+    }
+
+    $text = [regex]::Replace($Html, '<br\s*/?>', "`n", 'IgnoreCase')
+    $text = [regex]::Replace($text, '</(?:div|p|li|tr)>', "`n", 'IgnoreCase')
+    $text = [regex]::Replace($text, '<[^>]+>', '')
+    $text = [System.Net.WebUtility]::HtmlDecode($text)
+    return Format-CfSampleText -Text $text
+}
+
+function Format-CfSampleText {
+    param([string]$Text)
+
+    $text = $Text.Replace([char]0x00A0, [char]32)
+    $text = $text -replace "`r`n", "`n" -replace "`r", "`n"
+    $text = $text.Trim("`n")
+    return $text
+}
+
+function Get-CfUrlHash {
+    param([string]$Url)
+
+    $sha = [System.Security.Cryptography.SHA1]::Create()
+    try {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($Url)
+        $hash = $sha.ComputeHash($bytes)
+        return ([System.BitConverter]::ToString($hash) -replace '-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Get-CfSourceFile {
+    param(
+        [string]$BaseDir,
+        [string]$Name,
+        [string]$Ext
+    )
+
+    $extensions = if ($Ext) { @($Ext) } else { @('cpp', 'py') }
+    $directories = @()
+    if ($BaseDir) { $directories += $BaseDir }
+    $current = (Get-Location).Path
+    if ($directories -notcontains $current) { $directories += $current }
+
+    foreach ($extension in $extensions) {
+        foreach ($directory in $directories) {
+            $path = Join-Path $directory ("{0}.{1}" -f $Name, $extension)
+            if (Test-Path -LiteralPath $path) {
+                return [pscustomobject]@{ Path = (Resolve-Path -LiteralPath $path).Path; Ext = $extension }
+            }
+        }
+    }
+
+    return $null
+}
+
+function Get-CfPythonCommand {
+    foreach ($name in @('python', 'py')) {
+        $command = Get-Command $name -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $command) { continue }
+        try {
+            $null = & $command.Source --version 2>&1
+            if ($LASTEXITCODE -eq 0) { return $command.Source }
+        } catch {}
+    }
+    return $null
+}
+
+function Invoke-CfProgram {
+    param(
+        [string]$FilePath,
+        [string]$Arguments,
+        [string]$WorkingDirectory,
+        [string]$InputText,
+        [hashtable]$Environment,
+        [int]$TimeoutMs = 10000
+    )
+
+    if ($null -eq $InputText) { $InputText = '' }
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FilePath
+    $psi.Arguments = $Arguments
+    if ($WorkingDirectory) { $psi.WorkingDirectory = $WorkingDirectory }
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+
+    if ($Environment) {
+        foreach ($key in $Environment.Keys) {
+            $psi.EnvironmentVariables[[string]$key] = [string]$Environment[$key]
+        }
+    }
+
+    $maxOutputChars = 16MB
+    $inputBytes = (New-Object System.Text.UTF8Encoding $false).GetBytes($InputText)
+
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo = $psi
+    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    $started = $false
+
+    try {
+        # On a UTF-8 console, .NET writes a BOM to the child's stdin when it starts,
+        # which breaks the first "cin >> x". Use a BOM-less encoding while starting.
+        $savedEncoding = $null
+        try {
+            if ([Console]::InputEncoding.GetPreamble().Length -gt 0) {
+                $savedEncoding = [Console]::InputEncoding
+                [Console]::InputEncoding = New-Object System.Text.UTF8Encoding $false
+            }
+        } catch {}
+        try {
+            $started = $process.Start()
+        } finally {
+            if ($savedEncoding) { try { [Console]::InputEncoding = $savedEncoding } catch {} }
+        }
+
+        # Feed stdin and drain stdout/stderr together, so that neither a program that
+        # ignores its input nor one that prints forever can get past the limits.
+        $inputTask = $process.StandardInput.BaseStream.WriteAsync($inputBytes, 0, $inputBytes.Length)
+        $streams = @(
+            foreach ($reader in @($process.StandardOutput, $process.StandardError)) {
+                $buffer = New-Object char[] 65536
+                [pscustomobject]@{
+                    Reader = $reader
+                    Buffer = $buffer
+                    Text = New-Object System.Text.StringBuilder
+                    Task = $reader.ReadAsync($buffer, 0, $buffer.Length)
+                }
+            }
+        )
+
+        $timedOut = $false
+        $outputLimit = $false
+        while ($true) {
+            if ($inputTask -and $inputTask.IsCompleted) {
+                try { $process.StandardInput.Close() } catch {}
+                $inputTask = $null
+            }
+
+            foreach ($stream in $streams) {
+                if (-not $stream.Task -or -not $stream.Task.IsCompleted) { continue }
+                $count = $stream.Task.Result
+                if ($count -eq 0) { $stream.Task = $null; continue }
+                if ($stream.Text.Length + $count -gt $maxOutputChars) { $outputLimit = $true; break }
+                [void]$stream.Text.Append($stream.Buffer, 0, $count)
+                $stream.Task = $stream.Reader.ReadAsync($stream.Buffer, 0, $stream.Buffer.Length)
+            }
+            if ($outputLimit) { break }
+
+            $remaining = $TimeoutMs - $stopwatch.ElapsedMilliseconds
+            $reading = @($streams | Where-Object { $_.Task } | ForEach-Object { $_.Task })
+            if ($reading.Count -eq 0) {
+                # Both outputs are closed; only the exit itself is left to wait for.
+                $timedOut = -not $process.WaitForExit([int][Math]::Max(0, $remaining))
+                break
+            }
+            if ($remaining -le 0) { $timedOut = $true; break }
+
+            # Short waits keep Ctrl+C responsive.
+            if ($inputTask) { $reading += $inputTask }
+            [void][System.Threading.Tasks.Task]::WaitAny([System.Threading.Tasks.Task[]]$reading, [int][Math]::Min(200, $remaining))
+        }
+
+        $stopwatch.Stop()
+        if ($timedOut -or $outputLimit) {
+            return [pscustomobject]@{ TimedOut = $timedOut; OutputLimit = $outputLimit; ExitCode = $null; StdOut = ''; StdErr = ''; ElapsedMs = $stopwatch.ElapsedMilliseconds }
+        }
+
+        return [pscustomobject]@{
+            TimedOut = $false
+            OutputLimit = $false
+            ExitCode = $process.ExitCode
+            StdOut = $streams[0].Text.ToString()
+            StdErr = $streams[1].Text.ToString()
+            ElapsedMs = $stopwatch.ElapsedMilliseconds
+        }
+    } catch {
+        $stopwatch.Stop()
+        return [pscustomobject]@{ TimedOut = $false; OutputLimit = $false; ExitCode = -1; StdOut = ''; StdErr = $_.Exception.Message; ElapsedMs = $stopwatch.ElapsedMilliseconds }
+    } finally {
+        # Also reached on Ctrl+C, so a runaway solution never outlives the test.
+        if ($started) {
+            try {
+                if (-not $process.HasExited) {
+                    $process.Kill()
+                    [void]$process.WaitForExit(2000)
+                }
+            } catch {}
+        }
+        try { $process.Dispose() } catch {}
+    }
+}
+function Normalize-CfText {
+    param([string]$Text)
+
+    if ($null -eq $Text) { return '' }
+
+    $t = $Text.TrimStart([char[]]@([char]0xFEFF))
+    $t = $t.Replace([char]0x00A0, [char]32)
+    $t = $t -replace "`r`n", "`n" -replace "`r", "`n"
+    $lines = $t -split "`n"
+
+    # Like most Codeforces checkers, ignore blank lines and extra spaces.
+    $result = New-Object System.Collections.Generic.List[string]
+    foreach ($line in $lines) {
+        $clean = ($line -replace '\s+', ' ').Trim()
+        if ($clean -ne '') { $result.Add($clean) }
+    }
+
+    return ($result -join "`n")
+}
+function Format-CfIndented {
+    param(
+        [string]$Text,
+        [int]$MaxLength = 2000
+    )
+
+    if ($null -eq $Text) { $Text = '' }
+    $t = $Text -replace "`r`n", "`n" -replace "`r", "`n"
+    if ($t.Length -gt $MaxLength) {
+        $t = $t.Substring(0, $MaxLength) + "`n... (truncated)"
+    }
+    if ($t -eq '') { return '    <empty>' }
+
+    $lines = @($t -split "`n")
+    $last = $lines.Count - 1
+    while ($last -ge 0 -and $lines[$last] -eq '') { $last-- }
+    if ($last -lt 0) { return '    <empty>' }
+
+    return (($lines[0..$last]) | ForEach-Object { "    $_" }) -join "`n"
+}
