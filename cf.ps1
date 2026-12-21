@@ -1,4 +1,4 @@
-$global:CfBaseDir = "C:\Dev\CompetitiveProgramming\2526\Codeforces"
+﻿$global:CfBaseDir = "C:\Dev\CompetitiveProgramming\2526\Codeforces"
 $global:CfTestTimeoutMs = 10000
 
 function gpp {
@@ -163,6 +163,15 @@ function Invoke-CfTest {
         Write-Host "Source: $($file.Path)" -ForegroundColor DarkGray
 
         $samplesInfo = Get-CfProblemSamples -Id $problem.Id -Index $problem.Index -Url $problem.Url -Refresh:$parsed.Refresh
+        if (-not $samplesInfo -and $global:CfFetchBlocked) {
+            Write-Host "Codeforces is blocking automated requests right now. Try again later." -ForegroundColor Red
+            $samplesInfo = Read-CfSamplesFromClipboard -Id $problem.Id -Index $problem.Index -Url $problem.Url
+            if (-not $samplesInfo) {
+                $allPassed = $false
+                $failures += "$name (blocked)"
+                continue
+            }
+        }
         if (-not $samplesInfo) {
             Write-Host "Could not fetch sample tests from Codeforces." -ForegroundColor Red
             Write-Host "Try passing the problem URL directly, e.g. cf test $name https://codeforces.com/contest/123/problem/$($problem.Index)" -ForegroundColor Yellow
@@ -174,6 +183,8 @@ function Invoke-CfTest {
         $samples = @($samplesInfo.Samples)
         if ($samplesInfo.FromCache) {
             Write-Host "Samples: $($samples.Count) (cached)" -ForegroundColor DarkGray
+        } elseif ($samplesInfo.FromClipboard) {
+            Write-Host "Samples: $($samples.Count) from the clipboard" -ForegroundColor DarkGray
         } else {
             Write-Host "Samples: $($samples.Count) from $($samplesInfo.Url)" -ForegroundColor DarkGray
         }
@@ -542,7 +553,6 @@ function Get-CfProblemSamples {
     $oldCache = $null
     foreach ($candidate in $candidates) {
         $cacheFile = Join-Path $cacheDir ((Get-CfUrlHash -Url $candidate) + '.json')
-
         if (-not $Refresh -and (Test-Path -LiteralPath $cacheFile)) {
             try {
                 $cached = Get-Content -LiteralPath $cacheFile -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -555,10 +565,18 @@ function Get-CfProblemSamples {
                 }
             } catch {}
         }
+    }
 
+    $global:CfFetchBlocked = $false
+    foreach ($candidate in $candidates) {
+        $cacheFile = Join-Path $cacheDir ((Get-CfUrlHash -Url $candidate) + '.json')
         Write-Host "Fetching samples: $candidate" -ForegroundColor DarkGray
         $html = Get-CfPage -Url $candidate
-        if (-not $html) { continue }
+        if (-not $html) {
+            # Every page is blocked the same way, so the other addresses would fail too.
+            if ($global:CfFetchBlocked) { break }
+            continue
+        }
 
         if ($html -match '(?i)this is an interactive problem') {
             Write-Host "Note: this is an interactive problem; sample tests may not be runnable locally." -ForegroundColor Yellow
@@ -604,6 +622,7 @@ function Get-CfPage {
         if ($content -and $content -notmatch '<title>Just a moment\.\.\.</title>') {
             return $content
         }
+        if ($content) { $global:CfFetchBlocked = $true }
     } catch {}
 
     $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
@@ -614,8 +633,10 @@ function Get-CfPage {
             if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tempFile)) {
                 $content = Get-Content -LiteralPath $tempFile -Raw -Encoding UTF8
                 if ($content -and $content -notmatch '<title>Just a moment\.\.\.</title>') {
+                    $global:CfFetchBlocked = $false
                     return [string]$content
                 }
+                if ($content) { $global:CfFetchBlocked = $true }
             }
         } catch {} finally {
             try { Remove-Item -LiteralPath $tempFile -Force -ErrorAction SilentlyContinue } catch {}
@@ -759,6 +780,169 @@ function Format-CfSampleText {
     $text = $text -replace "`r`n", "`n" -replace "`r", "`n"
     $text = $text.Trim("`n")
     return $text
+}
+
+function Read-CfSamplesFromClipboard {
+    param(
+        [string]$Id,
+        [string]$Index,
+        [string]$Url
+    )
+
+    $pageUrl = if ($Url) { $Url } else { "https://codeforces.com/problemset/problem/$Id/$Index" }
+    # Only ask when someone can answer, e.g. not when cf test is run from a script.
+    $canAsk = $true
+    try { $canAsk = -not [Console]::IsInputRedirected } catch {}
+    if (-not $canAsk) { return $null }
+
+    Write-Host "You can copy the page yourself: open $pageUrl in your browser," -ForegroundColor Yellow
+    Write-Host "press Ctrl+A then Ctrl+C, and come back here." -ForegroundColor Yellow
+
+    for ($try = 1; $try -le 5; $try++) {
+        try {
+            $answer = Read-Host "Read the samples from your clipboard? (y/n)"
+        } catch {
+            return $null
+        }
+        if ($answer -notmatch '^\s*y') { return $null }
+
+        $text = ''
+        try { $text = Get-Clipboard -Format Text -Raw } catch {}
+        $page = ConvertFrom-CfPageText -Text $text
+        if (-not $page) {
+            Write-Host "The clipboard does not hold a Codeforces problem page. Copy the whole page with Ctrl+A, Ctrl+C." -ForegroundColor Yellow
+            continue
+        }
+        if ($page.Index -ne $Index) {
+            Write-Host "The clipboard has problem $($page.Index), but this is problem $Index. Copy the right page and try again." -ForegroundColor Yellow
+            continue
+        }
+
+        $samples = @(Get-CfSamplesFromHtml -Html $page.Html | Where-Object { $_ })
+        if ($samples.Count -eq 0) {
+            Write-Host "Found problem $($page.Index) in the clipboard, but no sample tests in it." -ForegroundColor Yellow
+            continue
+        }
+
+        $timeLimitMs = Get-CfTimeLimitFromHtml -Html $page.Html
+        $hints = Get-CfHintsFromHtml -Html $page.Html
+
+        # Save them like downloaded samples, so retries don't need another copy.
+        $cacheFile = Join-Path (Join-Path $env:TEMP 'cf-test-cache') ((Get-CfUrlHash -Url $pageUrl) + '.json')
+        try {
+            New-Item -ItemType Directory -Path (Split-Path -Parent $cacheFile) -Force | Out-Null
+            [pscustomobject]@{ Url = $pageUrl; Samples = $samples; TimeLimitMs = $timeLimitMs; Hints = $hints } |
+                ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $cacheFile -Encoding UTF8
+        } catch {}
+
+        return [pscustomobject]@{ Url = $pageUrl; Samples = $samples; TimeLimitMs = $timeLimitMs; Hints = $hints; FromCache = $false; FromClipboard = $true; CacheFiles = @($cacheFile) }
+    }
+    return $null
+}
+
+function ConvertFrom-CfPageText {
+    param([string]$Text)
+
+    # Turns the text of a copied problem page back into the HTML layout Codeforces uses,
+    # so the same code reads its samples, time limit and hints.
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+    $lines = ($Text.Replace([char]0x00A0, ' ') -replace "`r`n?", "`n") -split "`n"
+
+    $start = -1
+    for ($i = 0; $i -lt $lines.Count - 1; $i++) {
+        $title = [regex]::Match($lines[$i], '^\s*(?<index>[A-Z]\d?)\.\s+\S')
+        if ($title.Success -and $lines[$i + 1] -match '^\s*(?:time limit per test|ограничение по времени на тест)') {
+            $start = $i
+            $index = $title.Groups['index'].Value
+            break
+        }
+    }
+    if ($start -lt 0) { return $null }
+
+    $heading = @{
+        'Input' = 'input-specification'; 'Входные данные' = 'input-specification'
+        'Output' = 'output-specification'; 'Выходные данные' = 'output-specification'; 'Interaction' = 'output-specification'; 'Протокол взаимодействия' = 'output-specification'
+        'Example' = 'sample-tests'; 'Examples' = 'sample-tests'; 'Пример' = 'sample-tests'; 'Примеры' = 'sample-tests'
+        'Note' = 'note'; 'Notes' = 'note'; 'Примечание' = 'note'
+    }
+    $label = '^(?<kind>Input|Output|Входные данные|Выходные данные)\s*(?:Copy|Скопировать)?$'
+
+    $section = 'legend'
+    $sections = [ordered]@{ 'legend' = (New-Object System.Collections.Generic.List[string]) }
+    $samples = New-Object System.Collections.Generic.List[object]
+    $current = $null
+    $timeLimit = ''
+
+    for ($i = $start + 1; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i]
+        $trimmed = $line.Trim()
+        if ($trimmed -match '^Codeforces \(c\) Copyright') { break }
+
+        if ($section -eq 'legend' -and $i -le $start + 4 -and $trimmed -match '^(?:time limit per test|ограничение по времени на тест)\s*(?<limit>.+)$') {
+            $timeLimit = $matches['limit']
+            continue
+        }
+        # Firefox puts the value on the next line.
+        if ($section -eq 'legend' -and $i -le $start + 4 -and $trimmed -match '^(?:time limit per test|ограничение по времени на тест)$') {
+            if ($i + 1 -lt $lines.Count) { $timeLimit = $lines[$i + 1].Trim(); $i++ }
+            continue
+        }
+
+        if ($section -ne 'sample-tests' -and $heading.ContainsKey($trimmed)) {
+            $section = $heading[$trimmed]
+            if (-not $sections.Contains($section)) { $sections[$section] = New-Object System.Collections.Generic.List[string] }
+            continue
+        }
+
+        # Some pages have no "Example" heading in the copy; the first sample label starts them.
+        if ($section -eq 'output-specification' -and $trimmed -match '^(?:Input|Входные данные)\s*(?:Copy|Скопировать)$') {
+            $section = 'sample-tests'
+        }
+
+        if ($section -eq 'sample-tests') {
+            if ($heading.ContainsKey($trimmed) -and $heading[$trimmed] -eq 'note') {
+                $section = 'note'
+                $sections['note'] = New-Object System.Collections.Generic.List[string]
+                continue
+            }
+            if ($trimmed -match $label) {
+                $current = [pscustomobject]@{ Kind = $(if ($matches['kind'] -match '^(?:Input|Входные)') { 'input' } else { 'output' }); Lines = (New-Object System.Collections.Generic.List[string]) }
+                $samples.Add($current)
+                # Firefox puts the Copy button on its own line.
+                if ($i + 1 -lt $lines.Count -and $lines[$i + 1].Trim() -match '^(?:Copy|Скопировать)$') { $i++ }
+                continue
+            }
+            if ($current) { $current.Lines.Add($line.TrimEnd()) }
+            continue
+        }
+
+        $sections[$section].Add($line)
+    }
+
+    $encode = { param($value) [System.Net.WebUtility]::HtmlEncode($value) }
+    $html = New-Object System.Text.StringBuilder
+    [void]$html.Append('<div class="problem-statement"><div class="header">')
+    if ($timeLimit) { [void]$html.Append('<div class="time-limit"><div class="property-title">time limit per test</div>' + (& $encode $timeLimit) + '</div>') }
+    [void]$html.Append('</div>')
+    $order = @($sections.Keys | Where-Object { $_ -ne 'note' -and $_ -ne 'sample-tests' }) + 'sample-tests' + @($sections.Keys | Where-Object { $_ -eq 'note' })
+    foreach ($name in $order) {
+        if ($name -eq 'sample-tests') {
+            [void]$html.Append('<div class="sample-tests">')
+            foreach ($block in $samples) {
+                $content = (& $encode (($block.Lines -join "`n").Trim("`n")))
+                [void]$html.Append("<div class=`"$($block.Kind)`"><div class=`"title`">$($block.Kind)</div><pre>$content</pre></div>")
+            }
+            [void]$html.Append('</div>')
+            continue
+        }
+        # A copied paragraph is split wherever there was a formula; blank lines separate paragraphs.
+        $paragraphs = (($sections[$name] -join "`n") -split '\n\s*\n') | ForEach-Object { ($_ -replace '\s*\n\s*', ' ').Trim() } | Where-Object { $_ }
+        $body = ($paragraphs | ForEach-Object { '<p>' + (& $encode $_) + '</p>' }) -join ''
+        if ($name -eq 'legend') { [void]$html.Append("<div>$body</div>") } else { [void]$html.Append("<div class=`"$name`">$body</div>") }
+    }
+    [void]$html.Append('</div><script></script>')
+
+    return [pscustomobject]@{ Index = $index; Html = $html.ToString() }
 }
 
 function Get-CfUrlHash {
